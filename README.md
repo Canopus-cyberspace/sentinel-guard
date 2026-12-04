@@ -21,3 +21,5 @@ Windows 桌面网络与主机事件分析工具。Rust 服务收集和处理会�
 ```sh
 cargo test --locked -p sentinel-capabilities network_observations
 ```
+
+在 WSL 中用 `cargo test --locked -p sentinel-capabilities` 完整复测，222 项测试通过。

@@ -1501,6 +1501,8 @@ mod tests {
         drop(rx);
 
         handle_local_proxy_connection(&mut server_stream, peer_addr, &stats, &tx);
+        // Mirror the worker's connection lifetime so the client's read reaches EOF.
+        drop(server_stream);
 
         let response = client.join().expect("client join");
         assert_eq!(
