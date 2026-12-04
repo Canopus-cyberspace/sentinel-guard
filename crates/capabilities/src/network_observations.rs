@@ -6,7 +6,8 @@ use sentinel_contracts::{
     TransportProtocol, VisibilityLevel,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 pub const NETWORK_OBSERVATION_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(1, 0, 0);
@@ -92,45 +93,30 @@ impl FlowSessionizer {
         &self,
         input: FlowSessionizationInput,
     ) -> Result<FlowSessionizationOutput, NetworkObservationError> {
-        let mut flows = Vec::<FlowRecord>::new();
-        let mut indices = BTreeMap::<FlowKey, usize>::new();
+        let mut pending = Vec::<FlowAccumulator>::new();
+        let mut indices = HashMap::<FlowKey, usize>::new();
 
         for packet in &input.packet_records {
             let key = FlowKey::try_from_packet(packet)?;
-            if let Some(index) = indices.get(&key).copied() {
-                update_flow_from_packet(&mut flows[index], packet);
-                continue;
-            }
-
-            let mut flow = FlowRecord::new(
-                packet.src_ip,
-                key.src_port,
-                packet.dst_ip,
-                key.dst_port,
-                packet.protocol.clone(),
-                packet.direction.clone(),
-            );
-            flow.start_time = packet.timestamp.clone();
-            flow.trace_id = packet.trace_id.clone();
-            flow.process_ref = input
-                .process_context
-                .as_ref()
-                .map(|process| process.process_context_id.clone());
-            flow.attribution_confidence = if flow.process_ref.is_some() {
-                input.default_attribution_confidence.clone()
-            } else {
-                AttributionConfidence::Unknown
+            let flow = match indices.entry(key) {
+                Entry::Occupied(entry) => &mut pending[*entry.get()],
+                Entry::Vacant(entry) => {
+                    let flow = FlowAccumulator::new(entry.key(), packet, &input);
+                    let index = pending.len();
+                    pending.push(flow);
+                    entry.insert(index);
+                    &mut pending[index]
+                }
             };
-            flow.quality_score = quality_score(if packet.flags.malformed { 0.45 } else { 0.9 })?;
-            update_flow_from_packet(&mut flow, packet);
-            let index = flows.len();
-            flows.push(flow);
-            indices.insert(key, index);
+            flow.observe(packet);
         }
 
-        let mut sessions = Vec::new();
+        let mut flows = pending
+            .into_iter()
+            .map(FlowAccumulator::finish)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut sessions = Vec::with_capacity(flows.len());
         for flow in &mut flows {
-            finalize_flow_timing(flow);
             let mut session = SessionRecord::new(
                 flow.src_ip,
                 flow.src_port,
@@ -474,26 +460,26 @@ impl HttpMetadataPlugin {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct FlowKey {
-    protocol: String,
-    direction: String,
-    src_ip: String,
+    protocol: TransportProtocol,
+    direction: NetworkDirection,
+    src_ip: IpAddress,
     src_port: u16,
-    dst_ip: String,
+    dst_ip: IpAddress,
     dst_port: u16,
 }
 
 impl FlowKey {
     fn try_from_packet(packet: &PacketRecord) -> Result<Self, NetworkObservationError> {
         Ok(Self {
-            protocol: format!("{:?}", packet.protocol),
-            direction: format!("{:?}", packet.direction),
-            src_ip: packet.src_ip.to_string(),
+            protocol: packet.protocol.clone(),
+            direction: packet.direction.clone(),
+            src_ip: packet.src_ip,
             src_port: packet
                 .src_port
                 .ok_or(NetworkObservationError::MissingPort)?,
-            dst_ip: packet.dst_ip.to_string(),
+            dst_ip: packet.dst_ip,
             dst_port: packet
                 .dst_port
                 .ok_or(NetworkObservationError::MissingPort)?,
@@ -501,34 +487,63 @@ impl FlowKey {
     }
 }
 
-fn update_flow_from_packet(flow: &mut FlowRecord, packet: &PacketRecord) {
-    flow.end_time = Some(packet.timestamp.clone());
-    match packet.direction {
-        NetworkDirection::Inbound => {
-            flow.bytes_in = flow.bytes_in.saturating_add(u64::from(packet.length_bytes));
+struct FlowAccumulator {
+    flow: FlowRecord,
+    latest: Timestamp,
+    has_malformed_packet: bool,
+}
+
+impl FlowAccumulator {
+    fn new(key: &FlowKey, packet: &PacketRecord, input: &FlowSessionizationInput) -> Self {
+        let mut flow = FlowRecord::new(
+            key.src_ip,
+            key.src_port,
+            key.dst_ip,
+            key.dst_port,
+            key.protocol.clone(),
+            key.direction.clone(),
+        );
+        flow.start_time = packet.timestamp.clone();
+        flow.trace_id = packet.trace_id.clone();
+        if let Some(process) = &input.process_context {
+            flow.process_ref = Some(process.process_context_id.clone());
+            flow.attribution_confidence = input.default_attribution_confidence.clone();
+        }
+        Self {
+            flow,
+            latest: packet.timestamp.clone(),
+            has_malformed_packet: false,
+        }
+    }
+
+    fn observe(&mut self, packet: &PacketRecord) {
+        let flow = &mut self.flow;
+        if packet.timestamp < flow.start_time {
+            flow.start_time = packet.timestamp.clone();
+        }
+        if packet.timestamp > self.latest {
+            self.latest = packet.timestamp.clone();
+        }
+        self.has_malformed_packet |= packet.flags.malformed;
+        let bytes = u64::from(packet.length_bytes);
+        if packet.direction == NetworkDirection::Inbound {
+            flow.bytes_in = flow.bytes_in.saturating_add(bytes);
             flow.packets_in = flow.packets_in.saturating_add(1);
-        }
-        NetworkDirection::Outbound | NetworkDirection::Lateral | NetworkDirection::Loopback => {
-            flow.bytes_out = flow
-                .bytes_out
-                .saturating_add(u64::from(packet.length_bytes));
-            flow.packets_out = flow.packets_out.saturating_add(1);
-        }
-        NetworkDirection::Unknown => {
-            flow.bytes_out = flow
-                .bytes_out
-                .saturating_add(u64::from(packet.length_bytes));
+        } else {
+            flow.bytes_out = flow.bytes_out.saturating_add(bytes);
             flow.packets_out = flow.packets_out.saturating_add(1);
         }
     }
-}
 
-fn finalize_flow_timing(flow: &mut FlowRecord) {
-    if let Some(end_time) = &flow.end_time {
-        let duration = end_time
+    fn finish(mut self) -> Result<FlowRecord, NetworkObservationError> {
+        let duration = self
+            .latest
             .as_datetime()
-            .signed_duration_since(*flow.start_time.as_datetime());
-        flow.duration_millis = duration.num_milliseconds().try_into().ok();
+            .signed_duration_since(*self.flow.start_time.as_datetime());
+        self.flow.end_time = Some(self.latest);
+        self.flow.duration_millis = duration.num_milliseconds().try_into().ok();
+        self.flow.quality_score = quality_score(if self.has_malformed_packet { 0.45 } else { 0.9 })?;
+        Ok(self.flow)
     }
 }
 
@@ -550,10 +565,15 @@ fn flow_attribution_for(flow: &FlowRecord, process: &ProcessContext) -> FlowAttr
     attribution.signer_status = process.signer_status.clone();
     attribution.parent_process_ref = process.parent_process_ref.clone();
     attribution.user_session_ref = process.user_session_ref.clone();
-    attribution.local_ip = Some(flow.src_ip);
-    attribution.local_port = Some(flow.src_port);
-    attribution.remote_ip = Some(flow.dst_ip);
-    attribution.remote_port = Some(flow.dst_port);
+    let (local, remote) = if flow.direction == NetworkDirection::Inbound {
+        ((flow.dst_ip, flow.dst_port), (flow.src_ip, flow.src_port))
+    } else {
+        ((flow.src_ip, flow.src_port), (flow.dst_ip, flow.dst_port))
+    };
+    attribution.local_ip = Some(local.0);
+    attribution.local_port = Some(local.1);
+    attribution.remote_ip = Some(remote.0);
+    attribution.remote_port = Some(remote.1);
     attribution.visibility_level = VisibilityLevel::MetadataOnly;
     attribution.collection_mode = CollectionMode::Mock;
     attribution.attribution_status = match attribution.attribution_confidence {
@@ -770,6 +790,51 @@ mod tests {
         assert_eq!(flow.process_ref, Some(process.process_context_id));
         assert!(flow.session_ref.is_some());
         assert!(flow.quality_score.value() > 0.0);
+    }
+
+    #[test]
+    fn session_bounds_and_quality_do_not_depend_on_packet_arrival_order() {
+        let timestamp = |millis| {
+            Timestamp::from_datetime(chrono::DateTime::from_timestamp_millis(millis).unwrap())
+        };
+        let mut latest = packet(TransportProtocol::Tcp, 443, 100);
+        latest.timestamp = timestamp(3000);
+        let mut earliest = packet(TransportProtocol::Tcp, 443, 200);
+        earliest.timestamp = timestamp(1000);
+        earliest.flags.malformed = true;
+        let mut middle = packet(TransportProtocol::Tcp, 443, 300);
+        middle.timestamp = timestamp(2000);
+
+        for packets in [
+            vec![latest.clone(), earliest.clone(), middle.clone()],
+            vec![earliest, middle, latest],
+        ] {
+            let output = FlowSessionizer
+                .sessionize(FlowSessionizationInput::new(packets))
+                .unwrap();
+            let flow = &output.flows[0];
+            assert_eq!(flow.start_time, timestamp(1000));
+            assert_eq!(flow.end_time, Some(timestamp(3000)));
+            assert_eq!(flow.duration_millis, Some(2000));
+            assert_eq!(flow.bytes_out, 600);
+            assert_eq!(flow.quality_score, quality_score(0.45).unwrap());
+            assert_eq!(output.sessions[0].duration_millis, flow.duration_millis);
+            assert_eq!(output.sessions[0].flow_refs, vec![flow.flow_id.clone()]);
+        }
+    }
+
+    #[test]
+    fn inbound_attribution_uses_the_destination_as_the_local_endpoint() {
+        let mut inbound = packet(TransportProtocol::Tcp, 443, 128);
+        inbound.direction = NetworkDirection::Inbound;
+        let input = FlowSessionizationInput::new(vec![inbound.clone()]).with_process_context(process());
+        let output = FlowSessionizer.sessionize(input).unwrap();
+        let attribution = &output.attributions[0];
+        assert_eq!(output.flows[0].bytes_in, 128);
+        assert_eq!(attribution.local_ip, Some(inbound.dst_ip));
+        assert_eq!(attribution.local_port, inbound.dst_port);
+        assert_eq!(attribution.remote_ip, Some(inbound.src_ip));
+        assert_eq!(attribution.remote_port, inbound.src_port);
     }
 
     #[test]
