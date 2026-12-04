@@ -46,3 +46,5 @@ Thumbs.db
 *.svdat
 playwright-report/
 test-results/
+/frontend/vite.config.d.ts
+/frontend/vite.config.js
